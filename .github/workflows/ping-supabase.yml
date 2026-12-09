@@ -1,0 +1,50 @@
+name: Ping diário do Supabase
+
+# O Supabase grátis pausa o projeto depois de 7 dias sem uso.
+# Este ping faz uma leitura por dia na API do RV-INTERNO (Meu Dashboard e Alethe).
+# A URL e a chave vêm de frontend/js/config.js. A chave é a "publishable",
+# pública por natureza, e o RLS faz a leitura voltar vazia ([]). Mesmo assim, conta como uso.
+
+on:
+  schedule:
+    - cron: "23 9 * * *" # 06:23 no Recife
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: frontend/js/config.js
+          sparse-checkout-cone-mode: false
+      - name: Chamar a API do Supabase
+        run: |
+          URL=$(grep -oE "url: *'[^']+'" frontend/js/config.js | cut -d"'" -f2)
+          CHAVE=$(grep -oE "key: *'[^']+'" frontend/js/config.js | cut -d"'" -f2)
+          if [ -z "$URL" ] || [ -z "$CHAVE" ]; then
+            echo "::error::URL ou chave não encontradas em frontend/js/config.js"
+            exit 1
+          fi
+          # 1) Serviço de login: tem que responder 200.
+          curl --fail --silent --show-error --retry 3 --max-time 30 -o /dev/null \
+            -H "apikey: $CHAVE" "$URL/auth/v1/settings"
+
+          # 2) Banco: a tabela não dá permissão a quem não está logado (de propósito), então o
+          #    Postgres responde "permission denied" (código 42501, HTTP 401). Isso prova que a
+          #    requisição chegou ao banco. Qualquer outra resposta (ex.: projeto pausado, 5xx) falha.
+          CORPO=$(curl --silent --show-error --retry 3 --max-time 30 -w '\n%{http_code}' \
+            -H "apikey: $CHAVE" "$URL/rest/v1/dashboard?select=user_id&limit=1")
+          STATUS=$(echo "$CORPO" | tail -n1)
+          if [ "$STATUS" = "200" ] || { [ "$STATUS" = "401" ] && echo "$CORPO" | grep -q '"42501"'; }; then
+            echo "Ping ok: $URL (banco respondeu, HTTP $STATUS)"
+          else
+            echo "::error::Resposta inesperada do banco: HTTP $STATUS"
+            echo "$CORPO" | head -n 5
+            exit 1
+          fi
